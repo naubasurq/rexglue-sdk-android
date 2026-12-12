@@ -12,15 +12,175 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <utility>
+#include <vector>
+#include <dlfcn.h>
 
 #include <rex/assert.h>
 #include <rex/dbg.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/vulkan/deferred_command_buffer.h>
+#include <rex/logging.h>
 #include <rex/math.h>
 
 namespace rex::graphics::vulkan {
+
+// p4a-prof: GPU time per render pass / dispatch (diagnostic only).
+namespace {
+
+struct P4aProf {
+  static constexpr uint32_t kSlots = 24;
+  static constexpr uint32_t kQueries = 2048;
+  struct Seg {
+    uint32_t kind, w, h, draws;
+  };
+  struct Slot {
+    VkQueryPool pool = VK_NULL_HANDLE;
+    std::vector<Seg> segs;
+  };
+  struct Sum {
+    uint64_t n = 0, draws = 0;
+    double ms = 0.0;
+  };
+
+  Slot slots[kSlots];
+  uint32_t next_slot = 0;
+  Slot* cur = nullptr;
+  uint32_t w = 0, h = 0, draws = 0;
+  float period = 0.0f;
+  bool failed = false;
+  PFN_vkCreateQueryPool create = nullptr;
+  PFN_vkCmdResetQueryPool reset = nullptr;
+  PFN_vkCmdWriteTimestamp write = nullptr;
+  PFN_vkGetQueryPoolResults results = nullptr;
+
+  Sum pass, disp, other;
+  std::map<std::pair<uint32_t, uint32_t>, Sum> sizes;
+  uint64_t submits = 0, lost = 0, truncated = 0;
+  std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+
+  bool Init(VkPhysicalDevice physical_device) {
+    if (write) return true;
+    if (failed) return false;
+    void* lib = dlopen("libvulkan.so", RTLD_NOW);
+    if (!lib) lib = dlopen("libvulkan.so.1", RTLD_NOW);
+    PFN_vkGetPhysicalDeviceProperties props = nullptr;
+    if (lib) {
+      create = reinterpret_cast<PFN_vkCreateQueryPool>(dlsym(lib, "vkCreateQueryPool"));
+      reset = reinterpret_cast<PFN_vkCmdResetQueryPool>(dlsym(lib, "vkCmdResetQueryPool"));
+      results = reinterpret_cast<PFN_vkGetQueryPoolResults>(dlsym(lib, "vkGetQueryPoolResults"));
+      write = reinterpret_cast<PFN_vkCmdWriteTimestamp>(dlsym(lib, "vkCmdWriteTimestamp"));
+      props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+          dlsym(lib, "vkGetPhysicalDeviceProperties"));
+    }
+    if (!create || !reset || !results || !write || !props) {
+      failed = true;
+      write = nullptr;
+      REXGPU_ERROR("p4a-prof: could not load Vulkan functions");
+      return false;
+    }
+    VkPhysicalDeviceProperties p;
+    props(physical_device, &p);
+    period = p.limits.timestampPeriod;
+    REXGPU_INFO("p4a-prof: ready, period {} ns, supported {}", period,
+                uint32_t(p.limits.timestampComputeAndGraphics));
+    return true;
+  }
+
+  void Collect(VkDevice device, Slot& slot) {
+    if (slot.segs.empty()) return;
+    uint32_t count = uint32_t(slot.segs.size()) + 1;
+    std::vector<uint64_t> t(count);
+    if (results(device, slot.pool, 0, count, count * sizeof(uint64_t), t.data(), sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+      ++lost;
+      return;
+    }
+    ++submits;
+    for (size_t i = 0; i < slot.segs.size(); ++i) {
+      const Seg& s = slot.segs[i];
+      double ms = t[i + 1] > t[i] ? double(t[i + 1] - t[i]) * period * 1e-6 : 0.0;
+      Sum& sum = s.kind == 1 ? pass : s.kind == 2 ? disp : other;
+      ++sum.n;
+      sum.ms += ms;
+      sum.draws += s.draws;
+      if (s.kind == 1) {
+        Sum& size = sizes[{s.w, s.h}];
+        ++size.n;
+        size.ms += ms;
+        size.draws += s.draws;
+      }
+    }
+  }
+
+  void Report() {
+    auto now = std::chrono::steady_clock::now();
+    double dt = std::chrono::duration<double>(now - last).count();
+    if (dt < 5.0) return;
+    REXGPU_INFO(
+        "p4a-prof: {:.1f}s, submits {}, lost {}, cut {} | passes {} {:.0f} ms draws {} | "
+        "dispatches {} {:.0f} ms | other {:.0f} ms",
+        dt, submits, lost, truncated, pass.n, pass.ms, pass.draws, disp.n, disp.ms, other.ms);
+    std::vector<std::pair<std::pair<uint32_t, uint32_t>, Sum>> top(sizes.begin(), sizes.end());
+    std::sort(top.begin(), top.end(),
+              [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    for (size_t i = 0; i < top.size() && i < 6; ++i) {
+      REXGPU_INFO("p4a-prof:   pass {}x{}: n {}, {:.0f} ms, draws {}", top[i].first.first,
+                  top[i].first.second, top[i].second.n, top[i].second.ms, top[i].second.draws);
+    }
+    pass = disp = other = Sum();
+    sizes.clear();
+    submits = lost = truncated = 0;
+    last = now;
+  }
+
+  void Begin(VkDevice device, VkPhysicalDevice physical_device, VkCommandBuffer cb) {
+    cur = nullptr;
+    w = h = draws = 0;
+    if (!Init(physical_device)) return;
+    Slot& slot = slots[next_slot];
+    next_slot = (next_slot + 1) % kSlots;
+    if (slot.pool == VK_NULL_HANDLE) {
+      VkQueryPoolCreateInfo info = {};
+      info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      info.queryCount = kQueries;
+      if (create(device, &info, nullptr, &slot.pool) != VK_SUCCESS) {
+        slot.pool = VK_NULL_HANDLE;
+        return;
+      }
+    } else {
+      Collect(device, slot);
+    }
+    slot.segs.clear();
+    Report();
+    cur = &slot;
+    reset(cb, slot.pool, 0, kQueries);
+    write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.pool, 0);
+  }
+
+  // Ends the current segment: 0 other, 1 render pass, 2 dispatch.
+  void Mark(VkCommandBuffer cb, uint32_t kind, bool final = false) {
+    if (!cur) return;
+    // The last query is kept for the end of the command buffer.
+    if (cur->segs.size() + (final ? 1 : 2) >= kQueries) {
+      ++truncated;
+      return;
+    }
+    cur->segs.push_back({kind, kind == 1 ? w : 0, kind == 1 ? h : 0, kind == 1 ? draws : 0});
+    write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, cur->pool, uint32_t(cur->segs.size()));
+    draws = 0;
+  }
+};
+
+P4aProf p4a_prof;
+
+}  // namespace
+
 
 DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
                                              size_t initial_size)
@@ -41,6 +201,8 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       command_processor_.GetVulkanDevice()->functions();
   const uintmax_t* stream = command_stream_.data();
   size_t stream_remaining = command_stream_.size();
+  p4a_prof.Begin(command_processor_.GetVulkanDevice()->device(),
+                 command_processor_.GetVulkanDevice()->physical_device(), command_buffer);
   while (stream_remaining) {
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
     stream += kCommandHeaderSizeElements;
@@ -65,6 +227,9 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         } else {
           render_pass_begin_info.pClearValues = nullptr;
         }
+        p4a_prof.Mark(command_buffer, 0);
+        p4a_prof.w = args.render_area.extent.width;
+        p4a_prof.h = args.render_area.extent.height;
         dfn.vkCmdBeginRenderPass(command_buffer, &render_pass_begin_info, args.contents);
       } break;
 
@@ -165,18 +330,22 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkDispatch: {
         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
+        p4a_prof.Mark(command_buffer, 0);
         dfn.vkCmdDispatch(command_buffer, args.group_count_x, args.group_count_y,
                           args.group_count_z);
+        p4a_prof.Mark(command_buffer, 2);
       } break;
 
       case Command::kVkDraw: {
         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
+        ++p4a_prof.draws;
         dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count, args.first_vertex,
                       args.first_instance);
       } break;
 
       case Command::kVkDrawIndexed: {
         auto& args = *reinterpret_cast<const ArgsVkDrawIndexed*>(stream);
+        ++p4a_prof.draws;
         dfn.vkCmdDrawIndexed(command_buffer, args.index_count, args.instance_count,
                              args.first_index, args.vertex_offset, args.first_instance);
       } break;
@@ -188,6 +357,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkEndRenderPass:
         dfn.vkCmdEndRenderPass(command_buffer);
+        p4a_prof.Mark(command_buffer, 1);
         break;
 
       case Command::kVkBeginRendering: {
@@ -222,11 +392,15 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         rendering_info.pColorAttachments = color_attachments;
         rendering_info.pDepthAttachment = depth_attachment;
         rendering_info.pStencilAttachment = stencil_attachment;
+        p4a_prof.Mark(command_buffer, 0);
+        p4a_prof.w = rendering_info.renderArea.extent.width;
+        p4a_prof.h = rendering_info.renderArea.extent.height;
         dfn.vkCmdBeginRendering(command_buffer, &rendering_info);
       } break;
 
       case Command::kVkEndRendering:
         dfn.vkCmdEndRendering(command_buffer);
+        p4a_prof.Mark(command_buffer, 1);
         break;
 
       case Command::kVkPipelineBarrier: {
@@ -322,6 +496,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
     stream += header.arguments_size_elements;
     stream_remaining -= header.arguments_size_elements;
   }
+  p4a_prof.Mark(command_buffer, 0, true);
 }
 
 void DeferredCommandBuffer::CmdVkPipelineBarrier(
