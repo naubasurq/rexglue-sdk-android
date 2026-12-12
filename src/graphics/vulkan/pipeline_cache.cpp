@@ -48,6 +48,7 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/types.h>
+#include <rex/ui/vulkan/instance.h>
 #include <rex/ui/vulkan/util.h>
 
 REXCVAR_DEFINE_INT32(
@@ -759,12 +760,45 @@ VkPipelineCache VulkanPipelineCache::GetVkPipelineCache() {
   return vulkan_pipeline_cache_;
 }
 
-void VulkanPipelineCache::CreateVulkanPipelineCacheLocked() {
+bool VulkanPipelineCache::LoadVulkanPipelineCacheFunctionsLocked() {
+  if (vulkan_pipeline_cache_functions_loaded_) {
+    return true;
+  }
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   if (!vulkan_device) {
+    return false;
+  }
+  const ui::vulkan::VulkanInstance* const vulkan_instance = vulkan_device->vulkan_instance();
+  if (!vulkan_instance) {
+    return false;
+  }
+  PFN_vkGetDeviceProcAddr get_device_proc_addr =
+      vulkan_instance->functions().vkGetDeviceProcAddr;
+  if (!get_device_proc_addr) {
+    REXGPU_ERROR("VulkanPipelineCache: vkGetDeviceProcAddr is unavailable");
+    return false;
+  }
+  const VkDevice device = vulkan_device->device();
+  vk_create_pipeline_cache_ = reinterpret_cast<PFN_vkCreatePipelineCache>(
+      get_device_proc_addr(device, "vkCreatePipelineCache"));
+  vk_destroy_pipeline_cache_ = reinterpret_cast<PFN_vkDestroyPipelineCache>(
+      get_device_proc_addr(device, "vkDestroyPipelineCache"));
+  vk_get_pipeline_cache_data_ = reinterpret_cast<PFN_vkGetPipelineCacheData>(
+      get_device_proc_addr(device, "vkGetPipelineCacheData"));
+  if (!vk_create_pipeline_cache_ || !vk_destroy_pipeline_cache_ ||
+      !vk_get_pipeline_cache_data_) {
+    REXGPU_ERROR("VulkanPipelineCache: failed to load the pipeline cache functions");
+    return false;
+  }
+  vulkan_pipeline_cache_functions_loaded_ = true;
+  return true;
+}
+
+void VulkanPipelineCache::CreateVulkanPipelineCacheLocked() {
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  if (!vulkan_device || !LoadVulkanPipelineCacheFunctionsLocked()) {
     return;
   }
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
 
   std::vector<char> initial_data;
@@ -791,7 +825,7 @@ void VulkanPipelineCache::CreateVulkanPipelineCacheLocked() {
   create_info.pInitialData = initial_data.empty() ? nullptr : initial_data.data();
 
   VkPipelineCache new_cache = VK_NULL_HANDLE;
-  VkResult result = dfn.vkCreatePipelineCache(device, &create_info, nullptr, &new_cache);
+  VkResult result = vk_create_pipeline_cache_(device, &create_info, nullptr, &new_cache);
   if (result != VK_SUCCESS && !initial_data.empty()) {
     REXGPU_WARN(
         "VulkanPipelineCache: failed to load the persistent pipeline cache (result={}), "
@@ -799,7 +833,7 @@ void VulkanPipelineCache::CreateVulkanPipelineCacheLocked() {
         int32_t(result));
     create_info.initialDataSize = 0;
     create_info.pInitialData = nullptr;
-    result = dfn.vkCreatePipelineCache(device, &create_info, nullptr, &new_cache);
+    result = vk_create_pipeline_cache_(device, &create_info, nullptr, &new_cache);
   }
   if (result != VK_SUCCESS || new_cache == VK_NULL_HANDLE) {
     REXGPU_ERROR("VulkanPipelineCache: failed to create a Vulkan pipeline cache (result={})",
@@ -808,7 +842,7 @@ void VulkanPipelineCache::CreateVulkanPipelineCacheLocked() {
   }
 
   if (vulkan_pipeline_cache_ != VK_NULL_HANDLE) {
-    dfn.vkDestroyPipelineCache(device, vulkan_pipeline_cache_, nullptr);
+    vk_destroy_pipeline_cache_(device, vulkan_pipeline_cache_, nullptr);
   }
   vulkan_pipeline_cache_ = new_cache;
   vulkan_pipeline_cache_dirty_.store(false, std::memory_order_relaxed);
@@ -823,10 +857,11 @@ void VulkanPipelineCache::LoadVulkanPipelineCache(const std::filesystem::path& p
   std::lock_guard<std::mutex> lock(vulkan_pipeline_cache_mutex_);
   vulkan_pipeline_cache_path_ = path;
   if (vulkan_pipeline_cache_ != VK_NULL_HANDLE) {
-    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
-    if (vulkan_device) {
-      const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-      dfn.vkDestroyPipelineCache(vulkan_device->device(), vulkan_pipeline_cache_, nullptr);
+    if (LoadVulkanPipelineCacheFunctionsLocked() && vk_destroy_pipeline_cache_) {
+      const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+      if (vulkan_device) {
+        vk_destroy_pipeline_cache_(vulkan_device->device(), vulkan_pipeline_cache_, nullptr);
+      }
     }
     vulkan_pipeline_cache_ = VK_NULL_HANDLE;
   }
@@ -841,21 +876,23 @@ void VulkanPipelineCache::SaveVulkanPipelineCache() {
   if (vulkan_pipeline_cache_ == VK_NULL_HANDLE) {
     return;
   }
+  if (!LoadVulkanPipelineCacheFunctionsLocked()) {
+    return;
+  }
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   if (!vulkan_device) {
     return;
   }
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
 
   size_t data_size = 0;
-  if (dfn.vkGetPipelineCacheData(device, vulkan_pipeline_cache_, &data_size, nullptr) !=
+  if (vk_get_pipeline_cache_data_(device, vulkan_pipeline_cache_, &data_size, nullptr) !=
           VK_SUCCESS ||
       data_size == 0) {
     return;
   }
   std::vector<char> data(data_size);
-  if (dfn.vkGetPipelineCacheData(device, vulkan_pipeline_cache_, &data_size, data.data()) !=
+  if (vk_get_pipeline_cache_data_(device, vulkan_pipeline_cache_, &data_size, data.data()) !=
       VK_SUCCESS) {
     return;
   }
@@ -1040,8 +1077,8 @@ void VulkanPipelineCache::Shutdown() {
   // Persist the driver pipeline cache before destroying it, so the next run
   // does not need to recompile all the shaders on the CPU.
   SaveVulkanPipelineCache();
-  if (vulkan_pipeline_cache_ != VK_NULL_HANDLE) {
-    dfn.vkDestroyPipelineCache(device, vulkan_pipeline_cache_, nullptr);
+  if (vulkan_pipeline_cache_ != VK_NULL_HANDLE && vk_destroy_pipeline_cache_) {
+    vk_destroy_pipeline_cache_(device, vulkan_pipeline_cache_, nullptr);
     vulkan_pipeline_cache_ = VK_NULL_HANDLE;
   }
 

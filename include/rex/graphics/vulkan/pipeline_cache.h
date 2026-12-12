@@ -448,6 +448,13 @@ class VulkanPipelineCache {
   std::atomic<bool> vulkan_pipeline_cache_dirty_{false};
   std::chrono::steady_clock::time_point vulkan_pipeline_cache_last_save_ =
       std::chrono::steady_clock::now();
+  // Loaded through vkGetDeviceProcAddr rather than the device Functions table,
+  // so adding them does not change the ABI of classes shared with the runtime.
+  PFN_vkCreatePipelineCache vk_create_pipeline_cache_ = nullptr;
+  PFN_vkDestroyPipelineCache vk_destroy_pipeline_cache_ = nullptr;
+  PFN_vkGetPipelineCacheData vk_get_pipeline_cache_data_ = nullptr;
+  bool vulkan_pipeline_cache_functions_loaded_ = false;
+  bool LoadVulkanPipelineCacheFunctionsLocked();
   void CreateVulkanPipelineCacheLocked();
 
   // Currently open shader storage path.
