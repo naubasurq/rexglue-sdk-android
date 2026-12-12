@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <rex/assert.h>
 #include <rex/dbg.h>
@@ -203,6 +204,64 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
   size_t stream_remaining = command_stream_.size();
   p4a_prof.Begin(command_processor_.GetVulkanDevice()->device(),
                  command_processor_.GetVulkanDevice()->physical_device(), command_buffer);
+  // p4a-area: limit each render pass to the region its draws and clears touch.
+  static const bool p4a_clip =
+      access("/sdcard/Android/data/org.rexglue.p4arena/files/noclip", F_OK) != 0;
+  struct P4aArea {
+    uint32_t x = 0, y = 0;
+    bool full = false;
+  };
+  std::vector<P4aArea> p4a_areas;
+  size_t p4a_pass = 0;
+  {
+    const uintmax_t* s = command_stream_.data();
+    size_t left = command_stream_.size();
+    VkRect2D scissor = {};
+    bool known = false, inside = false;
+    auto add = [&p4a_areas](const VkRect2D& r) {
+      P4aArea& a = p4a_areas.back();
+      a.x = std::max(a.x, uint32_t(std::max(r.offset.x, 0)) + r.extent.width);
+      a.y = std::max(a.y, uint32_t(std::max(r.offset.y, 0)) + r.extent.height);
+    };
+    while (left) {
+      const CommandHeader& h = *reinterpret_cast<const CommandHeader*>(s);
+      s += kCommandHeaderSizeElements;
+      left -= kCommandHeaderSizeElements;
+      const uint8_t* data = reinterpret_cast<const uint8_t*>(s);
+      if (h.command == Command::kVkBeginRenderPass) {
+        p4a_areas.push_back(P4aArea());
+        inside = true;
+      } else if (h.command == Command::kVkEndRenderPass) {
+        inside = false;
+      } else if (h.command == Command::kVkSetScissor) {
+        auto& args = *reinterpret_cast<const ArgsVkSetScissor*>(s);
+        if (args.first_scissor == 0 && args.scissor_count) {
+          scissor = *reinterpret_cast<const VkRect2D*>(
+              data + rex::align(sizeof(ArgsVkSetScissor), alignof(VkRect2D)));
+          known = true;
+        }
+      } else if (inside && (h.command == Command::kVkDraw ||
+                            h.command == Command::kVkDrawIndexed)) {
+        if (known) {
+          add(scissor);
+        } else {
+          p4a_areas.back().full = true;
+        }
+      } else if (inside && h.command == Command::kVkClearAttachments) {
+        auto& args = *reinterpret_cast<const ArgsVkClearAttachments*>(s);
+        size_t offset =
+            rex::align(sizeof(ArgsVkClearAttachments), alignof(VkClearAttachment));
+        offset = rex::align(offset + sizeof(VkClearAttachment) * args.attachment_count,
+                            alignof(VkClearRect));
+        const VkClearRect* rects = reinterpret_cast<const VkClearRect*>(data + offset);
+        for (uint32_t i = 0; i < args.rect_count; ++i) {
+          add(rects[i].rect);
+        }
+      }
+      s += h.arguments_size_elements;
+      left -= h.arguments_size_elements;
+    }
+  }
   while (stream_remaining) {
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
     stream += kCommandHeaderSizeElements;
@@ -227,9 +286,18 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         } else {
           render_pass_begin_info.pClearValues = nullptr;
         }
+        if (p4a_clip && p4a_pass < p4a_areas.size()) {
+          const P4aArea& a = p4a_areas[p4a_pass];
+          if (!a.full && a.x && a.y) {
+            VkExtent2D& e = render_pass_begin_info.renderArea.extent;
+            e.width = std::min(e.width, (a.x + 63u) & ~63u);
+            e.height = std::min(e.height, (a.y + 63u) & ~63u);
+          }
+        }
+        ++p4a_pass;
         p4a_prof.Mark(command_buffer, 0);
-        p4a_prof.w = args.render_area.extent.width;
-        p4a_prof.h = args.render_area.extent.height;
+        p4a_prof.w = render_pass_begin_info.renderArea.extent.width;
+        p4a_prof.h = render_pass_begin_info.renderArea.extent.height;
         dfn.vkCmdBeginRenderPass(command_buffer, &render_pass_begin_info, args.contents);
       } break;
 
