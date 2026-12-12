@@ -45,6 +45,9 @@ extern "C" REX_GPU_PLUGIN_EXPORT rex::system::IGraphicsSystem* rex_gpu_create(
 #endif
 #if REX_HAS_VULKAN
   if (backend == "any" || backend == "vulkan") {
+    REXLOG_INFO(
+        "rexgpu-xenos: custom Vulkan backend for Mali active (quad/point expansion in VS, no "
+        "async frame skipping)");
     return new rex::graphics::vulkan::VulkanGraphicsSystem();
   }
 #endif
