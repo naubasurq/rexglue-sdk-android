@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <string>
@@ -705,6 +706,13 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   shader_storage_cache_root_ = cache_root;
   shader_storage_title_id_ = title_id;
 
+  // The Vulkan driver pipeline cache is shared by all pipelines; keep it next
+  // to the shader storage so it is reused across runs.
+  LoadVulkanPipelineCache(
+      shader_storage_shareable_root /
+      fmt::format("{:08X}.{}.vk.pipeline_cache", title_id,
+                  edram_fragment_shader_interlock ? "fsi" : "fbo"));
+
   // Start the storage writing thread.
   storage_write_flush_shaders_ = false;
   storage_write_flush_pipelines_ = false;
@@ -741,6 +749,158 @@ void VulkanPipelineCache::ShutdownShaderStorage() {
 
   shader_storage_cache_root_.clear();
   shader_storage_title_id_ = 0;
+}
+
+VkPipelineCache VulkanPipelineCache::GetVkPipelineCache() {
+  std::lock_guard<std::mutex> lock(vulkan_pipeline_cache_mutex_);
+  if (vulkan_pipeline_cache_ == VK_NULL_HANDLE) {
+    CreateVulkanPipelineCacheLocked();
+  }
+  return vulkan_pipeline_cache_;
+}
+
+void VulkanPipelineCache::CreateVulkanPipelineCacheLocked() {
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  if (!vulkan_device) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  std::vector<char> initial_data;
+  if (!vulkan_pipeline_cache_path_.empty()) {
+    std::ifstream cache_file(vulkan_pipeline_cache_path_, std::ios::binary | std::ios::ate);
+    if (cache_file) {
+      std::streamoff cache_size = cache_file.tellg();
+      if (cache_size > 0) {
+        initial_data.resize(static_cast<size_t>(cache_size));
+        cache_file.seekg(0, std::ios::beg);
+        cache_file.read(initial_data.data(), cache_size);
+        if (!cache_file) {
+          initial_data.clear();
+        }
+      }
+    }
+  }
+
+  VkPipelineCacheCreateInfo create_info;
+  create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  create_info.pNext = nullptr;
+  create_info.flags = 0;
+  create_info.initialDataSize = initial_data.size();
+  create_info.pInitialData = initial_data.empty() ? nullptr : initial_data.data();
+
+  VkPipelineCache new_cache = VK_NULL_HANDLE;
+  VkResult result = dfn.vkCreatePipelineCache(device, &create_info, nullptr, &new_cache);
+  if (result != VK_SUCCESS && !initial_data.empty()) {
+    REXGPU_WARN(
+        "VulkanPipelineCache: failed to load the persistent pipeline cache (result={}), "
+        "creating an empty one",
+        int32_t(result));
+    create_info.initialDataSize = 0;
+    create_info.pInitialData = nullptr;
+    result = dfn.vkCreatePipelineCache(device, &create_info, nullptr, &new_cache);
+  }
+  if (result != VK_SUCCESS || new_cache == VK_NULL_HANDLE) {
+    REXGPU_ERROR("VulkanPipelineCache: failed to create a Vulkan pipeline cache (result={})",
+                 int32_t(result));
+    return;
+  }
+
+  if (vulkan_pipeline_cache_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyPipelineCache(device, vulkan_pipeline_cache_, nullptr);
+  }
+  vulkan_pipeline_cache_ = new_cache;
+  vulkan_pipeline_cache_dirty_.store(false, std::memory_order_relaxed);
+  vulkan_pipeline_cache_last_save_ = std::chrono::steady_clock::now();
+  if (!initial_data.empty()) {
+    REXGPU_WARN("VulkanPipelineCache: loaded a persistent pipeline cache ({} bytes)",
+                initial_data.size());
+  }
+}
+
+void VulkanPipelineCache::LoadVulkanPipelineCache(const std::filesystem::path& path) {
+  std::lock_guard<std::mutex> lock(vulkan_pipeline_cache_mutex_);
+  vulkan_pipeline_cache_path_ = path;
+  if (vulkan_pipeline_cache_ != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+    if (vulkan_device) {
+      const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+      dfn.vkDestroyPipelineCache(vulkan_device->device(), vulkan_pipeline_cache_, nullptr);
+    }
+    vulkan_pipeline_cache_ = VK_NULL_HANDLE;
+  }
+  CreateVulkanPipelineCacheLocked();
+}
+
+void VulkanPipelineCache::SaveVulkanPipelineCache() {
+  if (vulkan_pipeline_cache_path_.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(vulkan_pipeline_cache_mutex_);
+  if (vulkan_pipeline_cache_ == VK_NULL_HANDLE) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  if (!vulkan_device) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  size_t data_size = 0;
+  if (dfn.vkGetPipelineCacheData(device, vulkan_pipeline_cache_, &data_size, nullptr) !=
+          VK_SUCCESS ||
+      data_size == 0) {
+    return;
+  }
+  std::vector<char> data(data_size);
+  if (dfn.vkGetPipelineCacheData(device, vulkan_pipeline_cache_, &data_size, data.data()) !=
+      VK_SUCCESS) {
+    return;
+  }
+
+  std::filesystem::path temp_path = vulkan_pipeline_cache_path_;
+  temp_path += ".tmp";
+  {
+    std::ofstream cache_file(temp_path, std::ios::binary | std::ios::trunc);
+    if (!cache_file) {
+      REXGPU_WARN("VulkanPipelineCache: failed to open the pipeline cache for writing: {}",
+                  rex::path_to_utf8(temp_path));
+      return;
+    }
+    cache_file.write(data.data(), static_cast<std::streamsize>(data_size));
+    if (!cache_file) {
+      return;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::rename(temp_path, vulkan_pipeline_cache_path_, ec);
+  if (ec) {
+    std::filesystem::remove(temp_path, ec);
+    REXGPU_WARN("VulkanPipelineCache: failed to store the pipeline cache: {}",
+                rex::path_to_utf8(vulkan_pipeline_cache_path_));
+    return;
+  }
+  vulkan_pipeline_cache_dirty_.store(false, std::memory_order_relaxed);
+  vulkan_pipeline_cache_last_save_ = std::chrono::steady_clock::now();
+}
+
+void VulkanPipelineCache::MaybeSaveVulkanPipelineCache() {
+  if (!vulkan_pipeline_cache_dirty_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  if (vulkan_pipeline_cache_path_.empty()) {
+    return;
+  }
+  if (IsCreatingPipelines()) {
+    return;
+  }
+  if (std::chrono::steady_clock::now() - vulkan_pipeline_cache_last_save_ <
+      std::chrono::seconds(20)) {
+    return;
+  }
+  SaveVulkanPipelineCache();
 }
 
 void VulkanPipelineCache::EndSubmission() {
@@ -789,6 +949,8 @@ void VulkanPipelineCache::EndSubmission() {
   }
 
   ProcessDeferredPipelineDestructions(false);
+
+  MaybeSaveVulkanPipelineCache();
 }
 
 void VulkanPipelineCache::Shutdown() {
@@ -874,6 +1036,14 @@ void VulkanPipelineCache::Shutdown() {
   shader_storage_index_ = 0;
   texture_binding_layout_map_.clear();
   texture_binding_layouts_.clear();
+
+  // Persist the driver pipeline cache before destroying it, so the next run
+  // does not need to recompile all the shaders on the CPU.
+  SaveVulkanPipelineCache();
+  if (vulkan_pipeline_cache_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyPipelineCache(device, vulkan_pipeline_cache_, nullptr);
+    vulkan_pipeline_cache_ = VK_NULL_HANDLE;
+  }
 
   // Shut down shader translation.
   shader_translator_.reset();
@@ -3479,9 +3649,19 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
 
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  VkPipeline pipeline;
-  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
-                                                         &pipeline_create_info, nullptr, &pipeline);
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkResult create_result;
+  {
+    std::lock_guard<std::mutex> pipeline_cache_lock(vulkan_pipeline_cache_mutex_);
+    if (vulkan_pipeline_cache_ == VK_NULL_HANDLE) {
+      CreateVulkanPipelineCacheLocked();
+    }
+    create_result = dfn.vkCreateGraphicsPipelines(
+        device, vulkan_pipeline_cache_, 1, &pipeline_create_info, nullptr, &pipeline);
+  }
+  if (create_result == VK_SUCCESS) {
+    vulkan_pipeline_cache_dirty_.store(true, std::memory_order_relaxed);
+  }
   if (create_result != VK_SUCCESS) {
     uint64_t ps_hash = creation_arguments.pixel_shader
                            ? creation_arguments.pixel_shader->shader().ucode_data_hash()

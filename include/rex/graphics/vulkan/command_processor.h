@@ -140,6 +140,8 @@ class VulkanCommandProcessor : public CommandProcessor {
         ->vulkan_device();
   }
 
+  VulkanPipelineCache* GetPipelineCache() const { return pipeline_cache_.get(); }
+
   bool CompileGlslToSpirv(VkShaderStageFlagBits stage, std::string_view source,
                           std::vector<uint32_t>& spirv_out, std::string& error_out) const;
 

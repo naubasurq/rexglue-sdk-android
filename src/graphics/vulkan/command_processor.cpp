@@ -1760,10 +1760,19 @@ bool VulkanCommandProcessor::SetupContext() {
       &swap_apply_gamma_pwl_fxaa_luma_pipeline_,
   };
   std::array<VkResult, 4> swap_apply_gamma_pipeline_create_results;
+  {
+  VkPipelineCache vk_pipeline_cache = pipeline_cache_
+                                           ? pipeline_cache_->GetVkPipelineCache()
+                                           : VK_NULL_HANDLE;
+  std::unique_lock<std::mutex> vk_pipeline_cache_lock;
+  if (pipeline_cache_) {
+    vk_pipeline_cache_lock =
+        std::unique_lock<std::mutex>(pipeline_cache_->GetVkPipelineCacheMutex());
+  }
   for (size_t i = 0; i < swap_apply_gamma_pipelines.size(); ++i) {
     swap_apply_gamma_pipeline_stages[1].module = swap_apply_gamma_pipeline_pixel_shaders[i];
     swap_apply_gamma_pipeline_create_results[i] = dfn.vkCreateGraphicsPipelines(
-        device, VK_NULL_HANDLE, 1, &swap_apply_gamma_pipeline_create_info, nullptr,
+        device, vk_pipeline_cache, 1, &swap_apply_gamma_pipeline_create_info, nullptr,
         swap_apply_gamma_pipelines[i]);
   }
   if (!vulkan_device->properties().imageViewFormatSwizzle) {
@@ -1782,7 +1791,7 @@ bool VulkanCommandProcessor::SetupContext() {
         return;
       }
       swap_apply_gamma_pipeline_stages[1].module = pixel_shader_module;
-      if (dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+      if (dfn.vkCreateGraphicsPipelines(device, vk_pipeline_cache, 1,
                                         &swap_apply_gamma_pipeline_create_info, nullptr,
                                         &pipeline_out) != VK_SUCCESS) {
         REXGPU_WARN("Failed to create {} pipeline", pipeline_name);
@@ -1796,6 +1805,7 @@ bool VulkanCommandProcessor::SetupContext() {
     create_rb_swap_pipeline(GetSwapApplyGammaPwlPixelRbSwapSource(),
                             swap_apply_gamma_pwl_rb_swap_pipeline_,
                             "swap gamma PWL red/blue fallback");
+  }
   }
   dfn.vkDestroyShaderModule(device, swap_apply_gamma_pipeline_stages[0].module, nullptr);
   for (VkShaderModule swap_apply_gamma_pixel_shader : swap_apply_gamma_pixel_shaders) {

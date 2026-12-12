@@ -11,6 +11,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -69,6 +70,16 @@ class VulkanPipelineCache {
                                bool blocking);
   void ShutdownShaderStorage();
   void EndSubmission();
+
+  // Shared Vulkan pipeline cache for the Mali driver - without it, every
+  // vkCreateGraphicsPipelines call recompiles the shaders from scratch on the
+  // CPU (especially costly with the Mali shader compiler).
+  VkPipelineCache GetVkPipelineCache();
+  std::mutex& GetVkPipelineCacheMutex() { return vulkan_pipeline_cache_mutex_; }
+  // Loads (or creates) the pipeline cache from/to the persistent file.
+  void LoadVulkanPipelineCache(const std::filesystem::path& path);
+  void SaveVulkanPipelineCache();
+  void MaybeSaveVulkanPipelineCache();
 
   VulkanShader* LoadShader(xenos::ShaderType shader_type, const uint32_t* host_address,
                            uint32_t dword_count);
@@ -428,6 +439,16 @@ class VulkanPipelineCache {
   // <Submission index, pipeline>.
   std::deque<std::pair<uint64_t, VkPipeline>> deferred_destroy_pipelines_;
   std::mutex deferred_destroy_lock_;
+
+  // VkPipelineCache shared by all pipeline creation paths, plus persistent
+  // storage so the driver does not need to recompile shaders between runs.
+  std::mutex vulkan_pipeline_cache_mutex_;
+  VkPipelineCache vulkan_pipeline_cache_ = VK_NULL_HANDLE;
+  std::filesystem::path vulkan_pipeline_cache_path_;
+  std::atomic<bool> vulkan_pipeline_cache_dirty_{false};
+  std::chrono::steady_clock::time_point vulkan_pipeline_cache_last_save_ =
+      std::chrono::steady_clock::now();
+  void CreateVulkanPipelineCacheLocked();
 
   // Currently open shader storage path.
   std::filesystem::path shader_storage_cache_root_;
