@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
 #include <algorithm>
 #include <filesystem>
 #include <array>
@@ -5057,6 +5058,30 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
 }
 
 void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_submission) {
+  static auto p4a_last = std::chrono::steady_clock::now();
+  static uint64_t p4a_last_frame = 0, p4a_last_sub = 0, p4a_waits = 0, p4a_fences = 0,
+                  p4a_calls = 0;
+  static double p4a_wait_ms = 0.0, p4a_wait_max = 0.0;
+  ++p4a_calls;
+  {
+    const auto p4a_now = std::chrono::steady_clock::now();
+    const double p4a_dt = std::chrono::duration<double>(p4a_now - p4a_last).count();
+    if (p4a_dt >= 2.0) {
+      REXGPU_INFO(
+          "p4a-gpu: {:.1f} frames/s, {:.1f} submits/s, waits {} (avg {:.1f} ms, max {:.1f} ms, "
+          "{:.1f} fences/wait), calls {}, in flight {}",
+          double(frame_current_ - p4a_last_frame) / p4a_dt,
+          double(GetCurrentSubmission() - p4a_last_sub) / p4a_dt, p4a_waits,
+          p4a_waits ? p4a_wait_ms / double(p4a_waits) : 0.0, p4a_wait_max,
+          p4a_waits ? double(p4a_fences) / double(p4a_waits) : 0.0, p4a_calls,
+          submissions_in_flight_fences_.size());
+      p4a_last = p4a_now;
+      p4a_last_frame = frame_current_;
+      p4a_last_sub = GetCurrentSubmission();
+      p4a_waits = p4a_fences = p4a_calls = 0;
+      p4a_wait_ms = p4a_wait_max = 0.0;
+    }
+  }
   // Only report once, no need to retry a wait that won't succeed anyway.
   if (device_lost_) {
     return;
@@ -5083,9 +5108,18 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // defined by vkQueueSubmit additionally include in the first
     // synchronization scope all commands that occur earlier in submission
     // order."
+    const auto p4a_wait_t0 = std::chrono::steady_clock::now();
     VkResult wait_result =
         dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
+    {
+      const double p4a_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - p4a_wait_t0).count();
+      ++p4a_waits;
+      p4a_fences += await_submission - submission_completed_;
+      p4a_wait_ms += p4a_ms;
+      if (p4a_ms > p4a_wait_max) p4a_wait_max = p4a_ms;
+    }
     if (wait_result == VK_SUCCESS) {
       fences_awaited += await_submission - submission_completed_;
     } else {
