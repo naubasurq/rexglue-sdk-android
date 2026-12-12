@@ -15,6 +15,9 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <map>
+#include <mutex>
 #include <string>
 
 #include <fcntl.h>
@@ -209,6 +212,123 @@ static PageAccess PermsToPageAccess(const char perms[5]) {
   return w ? PageAccess::kReadWrite : PageAccess::kReadOnly;
 }
 
+// Protection tracker.
+//
+// QueryProtect()/Protect(old_access) used to re-read and re-parse /proc/self/maps on every call.
+// The MMIO fault handler calls QueryProtect() for every write-watch fault (under the global
+// critical region), so on a device with a large address space the main guest thread spent almost
+// all of its time inside the kernel generating /proc/self/maps (hundreds of reads per second).
+//
+// Every place in this file that changes page protection records the result here, so lookups for
+// ranges the runtime has touched are answered from memory. Ranges that were never recorded fall
+// back to /proc/self/maps exactly like before, and that fallback result is NOT cached because
+// something outside this file could have changed it.
+class ProtectTracker {
+ public:
+  // Records that [begin, end) now has the given access. Both must be page aligned.
+  void Set(uintptr_t begin, uintptr_t end, PageAccess access) {
+    if (begin >= end) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    EraseLocked(begin, end);
+    auto it = map_.emplace(begin, Entry{end, access}).first;
+    // Merge with the next entry.
+    auto next = std::next(it);
+    if (next != map_.end() && next->first == it->second.end && next->second.access == access) {
+      it->second.end = next->second.end;
+      map_.erase(next);
+    }
+    // Merge with the previous entry.
+    if (it != map_.begin()) {
+      auto prev = std::prev(it);
+      if (prev->second.end == it->first && prev->second.access == access) {
+        prev->second.end = it->second.end;
+        map_.erase(it);
+      }
+    }
+  }
+
+  // Forgets everything in [begin, end) (the range was unmapped).
+  void Erase(uintptr_t begin, uintptr_t end) {
+    if (begin >= end) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    EraseLocked(begin, end);
+  }
+
+  // Looks up the entry containing address. On success returns the access and the end of the
+  // consecutive region that shares it.
+  bool Lookup(uintptr_t address, uintptr_t& out_end, PageAccess& out_access) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = map_.upper_bound(address);
+    if (it == map_.begin()) {
+      return false;
+    }
+    --it;
+    if (address >= it->second.end) {
+      return false;
+    }
+    out_end = it->second.end;
+    out_access = it->second.access;
+    return true;
+  }
+
+ private:
+  struct Entry {
+    uintptr_t end;
+    PageAccess access;
+  };
+
+  // Removes [begin, end) from the map, trimming or splitting entries that partially overlap.
+  void EraseLocked(uintptr_t begin, uintptr_t end) {
+    auto it = map_.upper_bound(begin);
+    if (it != map_.begin()) {
+      --it;  // First entry that starts at or before begin.
+    }
+    while (it != map_.end() && it->first < end) {
+      const uintptr_t e_begin = it->first;
+      const Entry e = it->second;
+      if (e.end <= begin) {
+        ++it;
+        continue;
+      }
+      it = map_.erase(it);
+      if (e_begin < begin) {
+        map_.emplace(e_begin, Entry{begin, e.access});  // Keep the left part.
+      }
+      if (e.end > end) {
+        map_.emplace(end, Entry{e.end, e.access});  // Keep the right part.
+        break;
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::map<uintptr_t, Entry> map_;
+};
+
+static ProtectTracker& GetProtectTracker() {
+  static ProtectTracker* tracker = new ProtectTracker();  // Intentionally leaked: used from fault handlers.
+  return *tracker;
+}
+
+// Records a successful protection change of [base, base + length) rounded out to host pages.
+static void TrackProtect(void* base_address, size_t length, PageAccess access) {
+  const uintptr_t page = static_cast<uintptr_t>(getpagesize());
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(base_address) & ~(page - 1);
+  const uintptr_t end = (reinterpret_cast<uintptr_t>(base_address) + length + page - 1) & ~(page - 1);
+  GetProtectTracker().Set(begin, end, access);
+}
+
+static void TrackUnmap(void* base_address, size_t length) {
+  const uintptr_t page = static_cast<uintptr_t>(getpagesize());
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(base_address) & ~(page - 1);
+  const uintptr_t end = (reinterpret_cast<uintptr_t>(base_address) + length + page - 1) & ~(page - 1);
+  GetProtectTracker().Erase(begin, end);
+}
+
 }  // namespace
 #endif  // REX_PLATFORM_LINUX
 
@@ -273,6 +393,10 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
 
   void* result = mmap(base_address, length, prot_initial, flags, -1, 0);
   if (result != MAP_FAILED) {
+#if REX_PLATFORM_LINUX
+    TrackProtect(result, length,
+                 allocation_type == AllocationType::kReserve ? PageAccess::kNoAccess : access);
+#endif
     return result;
   }
 #if defined(MAP_FIXED_NOREPLACE) && REX_PLATFORM_LINUX
@@ -282,6 +406,7 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
       (allocation_type == AllocationType::kCommit ||
        allocation_type == AllocationType::kReserveCommit)) {
     if (mprotect(base_address, length, static_cast<int>(prot_requested)) == 0) {
+      TrackProtect(base_address, length, access);
       return base_address;
     }
   }
@@ -297,13 +422,22 @@ bool DeallocFixed(void* base_address, size_t length, DeallocationType deallocati
       if (mprotect(base_address, length, PROT_NONE) != 0) {
         return false;
       }
+#if REX_PLATFORM_LINUX
+      TrackProtect(base_address, length, PageAccess::kNoAccess);
+#endif
 #if defined(MADV_DONTNEED)
       (void)madvise(base_address, length, MADV_DONTNEED);
 #endif
       return true;
     }
     case DeallocationType::kRelease: {
-      return munmap(base_address, length) == 0;
+      const bool unmapped = munmap(base_address, length) == 0;
+#if REX_PLATFORM_LINUX
+      if (unmapped) {
+        TrackUnmap(base_address, length);
+      }
+#endif
+      return unmapped;
     }
     default:
       // how we get here? :(
@@ -331,9 +465,16 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
   //             atomic in a mutli-threaded process either, but it's something to be aware of.
   // Query old access before changing, if the caller needs it
   if (out_old_access) {
-    LinuxMapEntry e;
-    if (FindEntryForAddress(base_address, e)) {
-      *out_old_access = PermsToPageAccess(e.perms);
+    uintptr_t tracked_end = 0;
+    PageAccess tracked_access = PageAccess::kNoAccess;
+    if (GetProtectTracker().Lookup(reinterpret_cast<uintptr_t>(base_address), tracked_end,
+                                   tracked_access)) {
+      *out_old_access = tracked_access;
+    } else {
+      LinuxMapEntry e;
+      if (FindEntryForAddress(base_address, e)) {
+        *out_old_access = PermsToPageAccess(e.perms);
+      }
     }
   }
 #endif
@@ -344,6 +485,11 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
     REXSYS_ERROR("mprotect({}, 0x{:X}, {}) failed: {} ({})", base_address, length, prot,
                  strerror(errno), errno);
   }
+#if REX_PLATFORM_LINUX
+  if (ret == 0) {
+    TrackProtect(base_address, length, access);
+  }
+#endif
   return ret == 0;
 }
 
@@ -400,6 +546,18 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
 #else
   access_out = PageAccess::kNoAccess;
   length = 0;
+
+  // Fast path: answered from the runtime's own bookkeeping, no /proc/self/maps parsing.
+  {
+    uintptr_t tracked_end = 0;
+    PageAccess tracked_access = PageAccess::kNoAccess;
+    const uintptr_t tracked_addr = reinterpret_cast<uintptr_t>(base_address);
+    if (GetProtectTracker().Lookup(tracked_addr, tracked_end, tracked_access)) {
+      length = static_cast<size_t>(tracked_end - tracked_addr);
+      access_out = tracked_access;
+      return true;
+    }
+  }
 
   LinuxMapEntry e;
   if (!FindEntryForAddress(base_address, e)) {
@@ -561,11 +719,20 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
     return nullptr;
   }
 
+#if REX_PLATFORM_LINUX
+  TrackProtect(result, length, access);
+#endif
   return result;
 }
 
 bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
-  return munmap(base_address, length) == 0;
+  const bool unmapped = munmap(base_address, length) == 0;
+#if REX_PLATFORM_LINUX
+  if (unmapped) {
+    TrackUnmap(base_address, length);
+  }
+#endif
+  return unmapped;
 }
 
 }  // namespace memory
